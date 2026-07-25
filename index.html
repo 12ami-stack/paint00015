@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D四角柱碁盤目（全方向手動回転・拡大版｜軽量版）</title>
+    <style>
+        body { margin: 0; background: #0b0b0b; color: #fff; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; overflow: hidden; }
+        h1 { font-size: 1.25rem; margin-bottom: 5px; }
+        .instructions { font-size: 0.85rem; color: #aaa; margin-bottom: 25px; background: rgba(255,255,255,0.08); padding: 12px 20px; border-radius: 12px; text-align: center; line-height: 1.6; }
+        .key { background: #444; padding: 2px 6px; border-radius: 4px; font-family: monospace; border-bottom: 2px solid #222; }
+        #stage { perspective: 1000px; width: 100%; height: 380px; display: flex; justify-content: center; align-items: center; }
+        #prism { width: 200px; height: 200px; position: relative; transform-style: preserve-3d; will-change: transform; }
+        .face { position: absolute; width: 200px; height: 200px; display: block; }
+        .front  { transform: translateZ(100px); }
+        .back   { transform: rotateY(180deg) translateZ(100px); }
+        .left   { transform: rotateY(-90deg) translateZ(100px); }
+        .right  { transform: rotateY(90deg) translateZ(100px); }
+        #dashboard { width: 450px; margin-top: 25px; display: flex; flex-direction: column; gap: 10px; background: rgba(0,0,0,0.5); padding: 14px; border-radius: 8px; border: 1px solid #222; }
+        .status-row { display: flex; justify-content: space-between; font-size: 0.85rem; font-weight: bold; }
+        .bar-container { width: 100%; height: 5px; background: #222; border-radius: 2px; overflow: hidden; margin-top: 4px; }
+        .bar { height: 100%; width: 50%; transition: width 0.05s ease; }
+    </style>
+</head>
+<body>
+
+    <h1>マルチフィジックス計算：全方向回転3D四角柱（軽量版）</h1>
+    <div class="instructions">
+        <span class="key">◀</span> <span class="key">▶</span> 左右：**形状・質感** / <span class="key">▲</span> <span class="key">▼</span> 上下：**温度**<br>
+        <span class="key">1</span> , <span class="key">2</span> : **左右回転** / <span class="key">3</span> , <span class="key">4</span> : **上下回転** / <span class="key">Space</span> : **拡大** / <span class="key">Enter</span> : **拡大リセット**
+    </div>
+
+    <div id="stage">
+        <div id="prism">
+            <canvas class="face front" width="200" height="200"></canvas><canvas class="face back" width="200" height="200"></canvas><canvas class="face left" width="200" height="200"></canvas><canvas class="face right" width="200" height="200"></canvas>
+        </div>
+    </div>
+
+    <div id="dashboard">
+        <div>
+            <div class="status-row"><span>木 (WOOD)</span><span id="angle-txt">X: -20° Y: 35° / 拡大: 1.0x</span><span>金属 (METAL)</span></div>
+            <div class="bar-container"><div id="shape-bar" class="bar" style="background: linear-gradient(90deg, #8a5a36, #00ffd5);"></div></div>
+        </div>
+        <div>
+            <div class="status-row"><span>常温 (COOL)</span><span id="temp-txt">温度: 25℃</span><span>高温 (HOT)</span></div>
+            <div class="bar-container"><div id="temp-bar" class="bar" style="background: linear-gradient(90deg, #00a2ff, #ff3300);"></div></div>
+        </div>
+    </div>
+
+    <script>
+        const prism = document.getElementById('prism'),
+              faces = document.querySelectorAll('.face'),
+              shapeBar = document.getElementById('shape-bar'),
+              tempBar = document.getElementById('temp-bar'),
+              tempTxt = document.getElementById('temp-txt'),
+              angleTxt = document.getElementById('angle-txt');
+
+        let materialMix = 0.5, temperature = 0.0, angleX = -20, angleY = 35, scaleModel = 1.0;
+
+        // 1. 400個のDOM要素をやめ、各面をcanvasで描画（Paintコストを激減させる本命の修正）
+        //    box-shadowによる個別要素のPaintは廃止し、ハイライトは色計算に直接織り込む
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const CELL = 20, GRID = 10, CANVAS_SIZE = 200;
+        const faceCtx = Array.from(faces).map(canvas => {
+            canvas.width = CANVAS_SIZE * dpr;
+            canvas.height = CANVAS_SIZE * dpr;
+            const ctx = canvas.getContext('2d');
+            ctx.scale(dpr, dpr);
+            return ctx;
+        });
+
+        // 「絶対に変化しない値」を事前計算してキャッシュ（sqrt/powは生成時1回だけ）
+        const positionFactorArr = new Float32Array(400);
+        const specLightArr = new Float32Array(400);
+        for (let faceIndex = 0; faceIndex < 4; faceIndex++) {
+            for (let i = 0; i < 100; i++) {
+                const idx = faceIndex * 100 + i;
+                const x = i % GRID, y = Math.floor(i / GRID);
+                positionFactorArr[idx] = (x + y + (faceIndex * 3)) / 27;
+                specLightArr[idx] = Math.max(0, 1 - (Math.sqrt((x - 4.5) ** 2 + (y - 4.5) ** 2) / 8));
+            }
+        }
+
+        // 2. 回転・拡大のみ更新（軽い：色計算やcanvas再描画は一切走らない）
+        function updateTransform() {
+            prism.style.transform = `rotateX(${angleX}deg) rotateY(${angleY}deg) scale3d(${scaleModel}, ${scaleModel}, ${scaleModel})`;
+            angleTxt.textContent = `X: ${angleX}° Y: ${angleY}° / 拡大: ${scaleModel.toFixed(1)}x`;
+        }
+
+        // 3. 質感・温度が変わった時だけ4枚のcanvasに描き直す（400要素のPaintではなく実質4回のビットマップ更新）
+        function updateMaterial() {
+            const celsius = Math.floor(25 + temperature * 1500);
+            tempTxt.textContent = `温度: ${celsius}℃`;
+            tempTxt.style.color = temperature > 0.6 ? '#ff3300' : '#fff';
+            shapeBar.style.width = (materialMix * 100) + '%';
+            tempBar.style.width = (temperature * 100) + '%';
+
+            const meltR = 255 * temperature;
+            const meltG = 120 * temperature * temperature;
+            const meltB = 30 * temperature * temperature * temperature;
+            const woodFadeR = 1 - temperature * 1.2;
+            const woodFadeG = 1 - temperature * 1.5;
+            const woodFadeB = 1 - temperature * 2.0;
+
+            for (let faceIndex = 0; faceIndex < 4; faceIndex++) {
+                const ctx = faceCtx[faceIndex];
+                ctx.fillStyle = 'rgba(0,0,0,0.5)';
+                ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE); // グリッドの目地(gap)
+
+                for (let i = 0; i < 100; i++) {
+                    const idx = faceIndex * 100 + i;
+                    const positionFactor = positionFactorArr[idx];
+                    const specLight = specLightArr[idx];
+                    const currentMix = Math.min(1, Math.max(0, materialMix + (positionFactor * 0.5 - 0.25)));
+
+                    let mR = 30 + specLight * 150, mG = 160 + specLight * 90, mB = 200 + specLight * 55;
+                    let wR = 110 + specLight * 30, wG = 65 + specLight * 15, wB = 35 + specLight * 5;
+
+                    if (temperature > 0.0) {
+                        mR = mR * (1 - temperature) + meltR * temperature;
+                        mG = mG * (1 - temperature) + meltG * temperature;
+                        mB = mB * (1 - temperature) + meltB * temperature;
+                        wR = wR * woodFadeR; wG = wG * woodFadeG; wB = wB * woodFadeB;
+                    }
+
+                    let fR = mR * currentMix + wR * (1 - currentMix);
+                    let fG = mG * currentMix + wG * (1 - currentMix);
+                    let fB = mB * currentMix + wB * (1 - currentMix);
+
+                    // box-shadowの代わりに、ハイライトを色そのものに加算(追加のPaintコストなし)
+                    if (currentMix > 0.5) {
+                        const hi = specLight * 60 * (1 - temperature);
+                        fR += hi; fG += hi; fB += hi;
+                    }
+                    fR = Math.min(255, Math.max(0, Math.floor(fR)));
+                    fG = Math.min(255, Math.max(0, Math.floor(fG)));
+                    fB = Math.min(255, Math.max(0, Math.floor(fB)));
+
+                    const x = i % GRID, y = Math.floor(i / GRID);
+                    ctx.fillStyle = `rgb(${fR},${fG},${fB})`;
+                    ctx.fillRect(x * CELL, y * CELL, CELL - 1, CELL - 1);
+                }
+            }
+        }
+
+        // 4. 「押している間」を管理し、速度に慣性(加速・減速)を持たせて滑らかに動かす
+        //    iOSのスクロール/ズームのように、離してもすぐ止まらず自然に減速する
+        const keysHeld = new Set();
+        const PREVENT_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Enter']);
+
+        window.addEventListener('keydown', (e) => {
+            if (PREVENT_KEYS.has(e.key) || e.code === 'Space') e.preventDefault();
+            if (e.key === 'Enter') { startSpringReset(); return; } // リセットはバネで1.0へスナップ
+            if (e.repeat) return; // OSのキーリピートは無視（速度は自前のループで作る）
+            keysHeld.add(e.key);
+            needFrame();
+        });
+        window.addEventListener('keyup', (e) => keysHeld.delete(e.key));
+        window.addEventListener('blur', () => keysHeld.clear());
+
+        // 各パラメータの速度（値/秒）。目標速度へ加速し、離したら0へ減速して自然に止まる。
+        let angleYVel = 0, angleXVel = 0, scaleVel = 0, matVel = 0, tempVel = 0;
+        const ROT_MAX = 150, ROT_ACCEL = 900, ROT_DECEL = 420;      // 度/秒
+        const SCALE_MAX = 1.1, SCALE_ACCEL = 6.5, SCALE_DECEL = 3.2; // 倍率/秒
+        const MAT_MAX = 0.55, MAT_ACCEL = 3.2, MAT_DECEL = 1.6;      // 0-1値/秒
+
+        // 現在値を目標速度へなめらかに近づける（frame-rate非依存のイージング）
+        function approach(vel, target, accel, dt) {
+            const diff = target - vel;
+            const step = accel * dt;
+            if (Math.abs(diff) <= step) return target;
+            return vel + Math.sign(diff) * step;
+        }
+
+        // 拡大リセット用バネ（少しだけ弾んでピタッと止まる、iOSのラバーバンド感）
+        let springActive = false;
+        const SPRING_K = 170, SPRING_C = 15;
+        function startSpringReset() { springActive = true; needFrame(); }
+
+        let lastTime = 0, loopRunning = false;
+        function needFrame() {
+            if (!loopRunning) { loopRunning = true; lastTime = performance.now(); requestAnimationFrame(loop); }
+        }
+
+        function loop(now) {
+            const dt = Math.min(0.05, (now - lastTime) / 1000); // タブ復帰時の急激なジャンプを防止
+            lastTime = now;
+
+            const rotL = keysHeld.has('1') ? -1 : 0, rotR = keysHeld.has('2') ? 1 : 0;
+            const rotU = keysHeld.has('3') ? 1 : 0, rotD = keysHeld.has('4') ? -1 : 0;
+            const zoomIn = keysHeld.has(' ') ? 1 : 0;
+            const matL = keysHeld.has('ArrowLeft') ? -1 : 0, matR = keysHeld.has('ArrowRight') ? 1 : 0;
+            const tUp = keysHeld.has('ArrowUp') ? 1 : 0, tDown = keysHeld.has('ArrowDown') ? -1 : 0;
+
+            const yDir = rotL + rotR, xDir = rotU + rotD, matDir = matL + matR, tDir = tUp + tDown;
+
+            angleYVel = approach(angleYVel, yDir * ROT_MAX, yDir !== 0 ? ROT_ACCEL : ROT_DECEL, dt);
+            angleXVel = approach(angleXVel, xDir * ROT_MAX, xDir !== 0 ? ROT_ACCEL : ROT_DECEL, dt);
+            matVel    = approach(matVel, matDir * MAT_MAX, matDir !== 0 ? MAT_ACCEL : MAT_DECEL, dt);
+            tempVel   = approach(tempVel, tDir * MAT_MAX, tDir !== 0 ? MAT_ACCEL : MAT_DECEL, dt);
+            if (!springActive) {
+                scaleVel = approach(scaleVel, zoomIn * SCALE_MAX, zoomIn !== 0 ? SCALE_ACCEL : SCALE_DECEL, dt);
+            }
+
+            let transformChanged = false, materialChanged = false;
+
+            if (Math.abs(angleYVel) > 0.001) { angleY = (angleY + angleYVel * dt) % 360; transformChanged = true; }
+            if (Math.abs(angleXVel) > 0.001) {
+                angleX += angleXVel * dt;
+                if (angleX > 85) { angleX = 85; angleXVel = 0; }
+                if (angleX < -85) { angleX = -85; angleXVel = 0; }
+                transformChanged = true;
+            }
+            if (Math.abs(matVel) > 0.0001) {
+                materialMix += matVel * dt;
+                if (materialMix > 1) { materialMix = 1; matVel = 0; }
+                if (materialMix < 0) { materialMix = 0; matVel = 0; }
+                materialChanged = true;
+            }
+            if (Math.abs(tempVel) > 0.0001) {
+                temperature += tempVel * dt;
+                if (temperature > 1) { temperature = 1; tempVel = 0; }
+                if (temperature < 0) { temperature = 0; tempVel = 0; }
+                materialChanged = true;
+            }
+
+            if (springActive) {
+                // 臨界減衰に近いバネで scaleModel を 1.0 へ収束させる（少し弾む）
+                const disp = scaleModel - 1.0;
+                const accel = -SPRING_K * disp - SPRING_C * scaleVel;
+                scaleVel += accel * dt;
+                scaleModel += scaleVel * dt;
+                transformChanged = true;
+                if (Math.abs(disp) < 0.001 && Math.abs(scaleVel) < 0.005) {
+                    scaleModel = 1.0; scaleVel = 0; springActive = false;
+                }
+            } else if (Math.abs(scaleVel) > 0.0005) {
+                scaleModel += scaleVel * dt;
+                scaleModel = Math.min(2.5, Math.max(1.0, scaleModel));
+                if (scaleModel === 2.5 || scaleModel === 1.0) scaleVel = 0;
+                transformChanged = true;
+            }
+
+            if (transformChanged) updateTransform();
+            if (materialChanged) updateMaterial();
+
+            const stillMoving = Math.abs(angleYVel) > 0.001 || Math.abs(angleXVel) > 0.001 ||
+                                 Math.abs(matVel) > 0.0001 || Math.abs(tempVel) > 0.0001 ||
+                                 Math.abs(scaleVel) > 0.0005 || springActive;
+
+            if (stillMoving || keysHeld.size > 0) {
+                requestAnimationFrame(loop);
+            } else {
+                loopRunning = false; // 完全停止したらループも止めてアイドル時の負荷ゼロを維持
+            }
+        }
+
+        updateTransform();
+        updateMaterial();
+    </script>
+</body>
+</html>
